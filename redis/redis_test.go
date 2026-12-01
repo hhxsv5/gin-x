@@ -1,9 +1,18 @@
 package redis
 
 import (
+	"bufio"
 	"errors"
+	"io"
+	"net"
 	"reflect"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
+
+	redigo "github.com/garyburd/redigo/redis"
 )
 
 type call struct {
@@ -36,6 +45,9 @@ func (f *fakeConn) Receive() (interface{}, error) {
 	}
 	v := f.replies[0]
 	f.replies = f.replies[1:]
+	if err, ok := v.(error); ok {
+		return nil, err
+	}
 	return v, nil
 }
 func TestConfig(t *testing.T) {
@@ -107,6 +119,22 @@ func TestPipeline(t *testing.T) {
 	c.Pipelining(nil)
 }
 
+func TestPipelineReceiveErrors(t *testing.T) {
+	cmds := []PipeLiningCmd{{"GET", "a"}, {"GET", "b"}, {"GET", "c"}, {"GET", "d"}}
+	commandErr := redigo.Error("WRONGTYPE")
+	replies := []interface{}{commandErr, "ok", io.ErrUnexpectedEOF, "unread"}
+	c := Client{conn: &fakeConn{replies: replies}}
+	got, err := c.PipeliningWithError(cmds)
+	if err != io.ErrUnexpectedEOF || len(got) != 2 || got[0].Error != commandErr || got[1].Reply != "ok" {
+		t.Fatalf("results = %v, batch error = %v", got, err)
+	}
+	c.conn = &fakeConn{replies: replies}
+	legacy := c.Pipelining(cmds)
+	if len(legacy) != 4 || !reflect.DeepEqual(legacy[:2], got) || legacy[2].Error != err || legacy[3].Error != err {
+		t.Fatalf("legacy results = %v", legacy)
+	}
+}
+
 func TestReadCommands(t *testing.T) {
 	f := &fakeConn{reply: []byte("# Keyspace\r\ndb0:keys=2,expires=0\r\ndb2:keys=1,expires=1\r\n")}
 	c := Client{conn: f}
@@ -136,5 +164,197 @@ func TestReadCommands(t *testing.T) {
 	}
 	if _, err := c.SerializedLength("k"); err == nil {
 		t.Fatal("expected error")
+	}
+}
+
+func TestMalformedRepliesAndCommandErrors(t *testing.T) {
+	f := &fakeConn{err: errors.New("disconnected")}
+	c := Client{conn: f}
+	var dest struct{ Name string }
+	if _, err := c.GetDatabases(); err == nil {
+		t.Error("expected INFO error")
+	}
+	if err := c.HGetAll("h", &dest); err == nil {
+		t.Error("expected HGETALL error")
+	}
+	if _, err := c.PipeliningWithError([]PipeLiningCmd{{"GET", "x"}}); err == nil {
+		t.Error("expected pipeline send error")
+	}
+	if _, err := c.PipeliningWithError(nil); err == nil {
+		t.Error("expected empty pipeline error")
+	}
+	f.err = nil
+	for _, reply := range []string{"dbbroken", "dbx:keys=1"} {
+		f.reply = []byte(reply)
+		if _, err := c.GetDatabases(); err == nil {
+			t.Errorf("expected invalid keyspace error for %q", reply)
+		}
+	}
+	f.reply = []byte("missing fields")
+	if _, err := c.SerializedLength("k"); err == nil {
+		t.Error("expected missing serialized length error")
+	}
+	if _, err := c.GetInfo("server"); err == nil {
+		t.Error("expected invalid info error")
+	}
+	f.reply = []byte("# Server\r\nvalue:a:b\r\n")
+	info, err := c.GetInfo("server")
+	if err != nil || info["value"] != "a:b" {
+		t.Fatal(info, err)
+	}
+	cursor := uint64(42)
+	f.reply = []interface{}{[]byte("bad"), []interface{}{}}
+	if _, err := c.Scan(&cursor, "*", 1); err == nil || cursor != 42 {
+		t.Fatal(cursor, err)
+	}
+	if _, err := c.Scan(nil, "*", 1); err == nil {
+		t.Fatal("expected nil cursor error")
+	}
+}
+
+func TestConcurrentPoolAuthentication(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	commands := make(chan []string, 100)
+	var servers sync.WaitGroup
+	var connections int32
+	go func() {
+		for {
+			conn, err := listener.Accept()
+			if err != nil {
+				return
+			}
+			atomic.AddInt32(&connections, 1)
+			servers.Add(1)
+			go func() {
+				defer servers.Done()
+				defer conn.Close()
+				reader := bufio.NewReader(conn)
+				database := "0"
+				for {
+					line, err := reader.ReadString('\n')
+					if err != nil {
+						return
+					}
+					count, err := strconv.Atoi(strings.TrimSpace(strings.TrimPrefix(line, "*")))
+					if err != nil {
+						return
+					}
+					var args []string
+					for i := 0; i < count; i++ {
+						line, err = reader.ReadString('\n')
+						if err != nil {
+							return
+						}
+						size, err := strconv.Atoi(strings.TrimSpace(strings.TrimPrefix(line, "$")))
+						if err != nil {
+							return
+						}
+						b := make([]byte, size+2)
+						if _, err = io.ReadFull(reader, b); err != nil {
+							return
+						}
+						args = append(args, string(b[:size]))
+					}
+					commands <- args
+					response := "+OK\r\n"
+					switch args[0] {
+					case "SELECT":
+						database = args[1]
+					case "GET":
+						// Each database has its own value for the same fixture key.
+						response = "+value-in-db-" + database + "\r\n"
+					}
+					if _, err = io.WriteString(conn, response); err != nil {
+						return
+					}
+				}
+			}()
+		}
+	}()
+	host, portText, err := net.SplitHostPort(listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	port, err := strconv.Atoi(portText)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := &Config{Host: host, Port: uint16(port), Password: "secret", Database: 2, Pool: &PoolConfig{MaxIdle: 32}}
+	configs["parallel-test"] = cfg
+	t.Run("reuse after switching databases", func(t *testing.T) {
+		first, err := NewClientWithError("parallel-test")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := first.Select(7); err != nil {
+			t.Fatal(err)
+		}
+		if value, err := first.Get("marker"); value != "value-in-db-7" || err != nil {
+			t.Fatalf("first read: %q, %v", value, err)
+		}
+		if err := first.Close(); err != nil {
+			t.Fatal(err)
+		}
+		next, err := NewClientWithError("parallel-test")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer next.Close()
+		if value, err := next.Get("marker"); value != "value-in-db-2" || err != nil {
+			t.Fatalf("second read: %q, %v", value, err)
+		}
+		if count := atomic.LoadInt32(&connections); count != 1 {
+			t.Fatalf("expected connection reuse, opened %d connections", count)
+		}
+	})
+	var clients sync.WaitGroup
+	failures := make(chan error, 24)
+	for i := 0; i < 24; i++ {
+		clients.Add(1)
+		go func() {
+			defer clients.Done()
+			c, err := NewClientWithError("parallel-test")
+			if err != nil {
+				failures <- err
+				return
+			}
+			if c.Id != "parallel-test" {
+				failures <- errors.New("wrong client ID")
+			}
+			_ = c.Close()
+		}()
+	}
+	clients.Wait()
+	close(failures)
+	for err := range failures {
+		t.Error(err)
+	}
+	poolMu.Lock()
+	p := pools["parallel-test"]
+	delete(pools, "parallel-test")
+	poolMu.Unlock()
+	delete(configs, "parallel-test")
+	if p == nil {
+		t.Fatal("missing pool")
+	}
+	_ = p.Close()
+	_ = listener.Close()
+	servers.Wait()
+	close(commands)
+	auth, selects := 0, 0
+	for cmd := range commands {
+		if len(cmd) == 2 && cmd[0] == "AUTH" && cmd[1] == "secret" {
+			auth++
+		}
+		if len(cmd) == 2 && cmd[0] == "SELECT" && cmd[1] == "2" {
+			selects++
+		}
+	}
+	if auth == 0 || auth != int(connections) || selects != 26 {
+		t.Fatalf("AUTH=%d SELECT=%d", auth, selects)
 	}
 }

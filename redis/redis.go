@@ -4,9 +4,9 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
-	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/garyburd/redigo/redis"
@@ -16,6 +16,7 @@ import (
 var (
 	configs = make(map[string]*Config)
 	pools   = make(map[string]*redis.Pool)
+	poolMu  sync.Mutex
 )
 
 func init() {
@@ -25,7 +26,8 @@ func init() {
 		panic(err)
 	}
 	for db, config := range redisConfigs {
-		configs[db] = &config
+		cfg := config
+		configs[db] = &cfg
 	}
 }
 
@@ -63,41 +65,53 @@ func GetConfig(conn string) (*Config, error) {
 	return nil, errors.New(fmt.Sprintf("invalid connection: %s", conn))
 }
 
+// NewClient retains the historical panic-on-error behavior.
 func NewClient(db string) *Client {
-	cfg, err := GetConfig(db)
+	c, err := NewClientWithError(db)
 	if err != nil {
 		panic(err)
 	}
+	return c
+}
 
-	if cfg.Pool != nil {
-		if p, ok := pools[db]; !ok {
-			p = &redis.Pool{
-				MaxIdle:     cfg.Pool.MaxIdle,
-				MaxActive:   cfg.Pool.MaxActive,
-				IdleTimeout: cfg.Pool.IdleTimeout * time.Second,
-				Dial: func() (redis.Conn, error) {
-					return redis.Dial("tcp", cfg.String(), redis.DialDatabase(int(cfg.Database)))
-				},
-			}
-			pools[db] = p
-		}
-
-		return &Client{Id: "", conn: pools[db].Get()}
-	} else {
-		conn, err := redis.Dial("tcp", cfg.String(), redis.DialDatabase(int(cfg.Database)))
-		if err != nil {
-			panic(err)
-		}
-
-		if cfg.Password != "" {
-			_, err := conn.Do("AUTH", cfg.Password)
-			if err != nil {
-				panic(err)
-			}
-		}
-		return &Client{Id: db, conn: conn}
+// NewClientWithError returns connection and configuration errors to the caller.
+func NewClientWithError(db string) (*Client, error) {
+	cfg, err := GetConfig(db)
+	if err != nil {
+		return nil, err
 	}
-
+	dial := func() (redis.Conn, error) {
+		return redis.Dial("tcp", cfg.String(), redis.DialPassword(cfg.Password), redis.DialDatabase(int(cfg.Database)))
+	}
+	if cfg.Pool == nil {
+		conn, err := dial()
+		if err != nil {
+			return nil, err
+		}
+		return &Client{Id: db, conn: conn}, nil
+	}
+	poolMu.Lock()
+	p := pools[db]
+	if p == nil {
+		p = &redis.Pool{
+			MaxIdle:     cfg.Pool.MaxIdle,
+			MaxActive:   cfg.Pool.MaxActive,
+			IdleTimeout: cfg.Pool.IdleTimeout * time.Second,
+			Dial:        dial,
+			TestOnBorrow: func(conn redis.Conn, _ time.Time) error {
+				_, err := conn.Do("SELECT", cfg.Database)
+				return err
+			},
+		}
+		pools[db] = p
+	}
+	poolMu.Unlock()
+	conn := p.Get()
+	if err := conn.Err(); err != nil {
+		_ = conn.Close()
+		return nil, err
+	}
+	return &Client{Id: db, conn: conn}, nil
 }
 
 func (c Client) Select(db uint64) error {
@@ -106,41 +120,44 @@ func (c Client) Select(db uint64) error {
 }
 
 func (c Client) GetDatabases() (map[uint64]string, error) {
-	var databases = make(map[uint64]string)
-
-	reply, err := c.conn.Do("INFO", "Keyspace")
-	keyspace, err := redis.String(reply, err)
-	keyspace = strings.Trim(keyspace[12:], "\n")
-	keyspaces := strings.Split(keyspace, "\r")
-
-	for _, db := range keyspaces {
-		strs := strings.Split(db, ":")
-		strs[0] = strings.Trim(strs[0], "\n")
-		if strs[0] == "" {
+	reply, err := redis.String(c.conn.Do("INFO", "Keyspace"))
+	if err != nil {
+		return nil, err
+	}
+	databases := make(map[uint64]string)
+	for _, line := range strings.Split(reply, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(line, "#") {
 			continue
 		}
-
-		dbi, _ := strconv.ParseUint(strs[0][2:], 10, 64)
-		databases[dbi] = strs[1]
+		parts := strings.SplitN(line, ":", 2)
+		if len(parts) != 2 || !strings.HasPrefix(parts[0], "db") {
+			return nil, fmt.Errorf("invalid keyspace entry: %q", line)
+		}
+		id, err := strconv.ParseUint(parts[0][2:], 10, 64)
+		if err != nil {
+			return nil, fmt.Errorf("invalid keyspace entry %q: %v", line, err)
+		}
+		databases[id] = parts[1]
 	}
-	return databases, err
+	return databases, nil
 }
 
 func (c Client) Scan(cursor *uint64, match string, limit uint64) ([]string, error) {
-	reply, err := c.conn.Do("SCAN", *cursor, "MATCH", match, "COUNT", limit)
-	result, err := redis.Values(reply, err)
-
-	var keys []string
-
-	for _, v := range result {
-		switch v.(type) {
-		case []uint8:
-			*cursor, _ = redis.Uint64(v, nil)
-		case []interface{}:
-			keys, _ = redis.Strings(v, nil)
-		}
+	if cursor == nil {
+		return nil, errors.New("nil scan cursor")
 	}
-	return keys, err
+	values, err := redis.Values(c.conn.Do("SCAN", *cursor, "MATCH", match, "COUNT", limit))
+	if err != nil {
+		return nil, err
+	}
+	var next uint64
+	var keys []string
+	if _, err = redis.Scan(values, &next, &keys); err != nil {
+		return nil, err
+	}
+	*cursor = next
+	return keys, nil
 }
 
 func (c Client) Ttl(key string) (int64, error) {
@@ -157,10 +174,12 @@ func (c Client) SerializedLength(key string) (uint64, error) {
 		return 0, err
 	}
 
-	debugs := strings.Split(debug, " ")
-	items := strings.Split(debugs[4], ":")
-
-	return strconv.ParseUint(items[1], 10, 64)
+	for _, field := range strings.Fields(debug) {
+		if strings.HasPrefix(field, "serializedlength:") {
+			return strconv.ParseUint(strings.TrimPrefix(field, "serializedlength:"), 10, 64)
+		}
+	}
+	return 0, fmt.Errorf("missing serializedlength in DEBUG OBJECT response")
 }
 
 func (c Client) HmSet(key string, kv map[string]interface{}) error {
@@ -191,8 +210,10 @@ func (c Client) Setex(key string, expire int, value interface{}) error {
 func (c Client) HGetAll(key string, value interface{}) error {
 	reply, err := c.conn.Do("HGETALL", key)
 	v, err := redis.Values(reply, err)
-	err = redis.ScanStruct(v, value)
-	return err
+	if err != nil {
+		return err
+	}
+	return redis.ScanStruct(v, value)
 }
 
 func (c Client) Get(key string) (string, error) {
@@ -201,23 +222,21 @@ func (c Client) Get(key string) (string, error) {
 }
 
 func (c Client) GetInfo(section string) (map[string]string, error) {
-	section = strings.Title(strings.ToLower(section))
-	info := make(map[string]string)
-	reply, err := c.conn.Do("INFO", section)
+	reply, err := redis.String(c.conn.Do("INFO", section))
 	if err != nil {
 		return nil, err
 	}
-	strReply := string(reply.([]byte))
-	strReply = strings.Replace(strReply, "\r\n", "**", -1)
-	expr := fmt.Sprintf(".* %s(.*)", section)
-	reg, _ := regexp.Compile(expr)
-	subStr := reg.FindStringSubmatch(strReply)[1]
-	subStr = strings.Trim(subStr, "*")
-	sliceSubstr := strings.Split(subStr, "**")
-
-	for _, s := range sliceSubstr {
-		sslice := strings.Split(s, ":")
-		info[sslice[0]] = sslice[1]
+	info := make(map[string]string)
+	for _, line := range strings.Split(reply, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		parts := strings.SplitN(line, ":", 2)
+		if len(parts) != 2 {
+			return nil, fmt.Errorf("invalid INFO entry: %q", line)
+		}
+		info[parts[0]] = parts[1]
 	}
 	return info, nil
 }
@@ -232,33 +251,53 @@ type PipeLiningResult struct {
 	Error error
 }
 
+// Pipelining preserves the original API; use PipeliningWithError to inspect transport errors.
 func (c Client) Pipelining(cmds []PipeLiningCmd) []PipeLiningResult {
 	if len(cmds) == 0 {
 		panic(errors.New("no cmds for pipelining"))
 	}
-	for _, cmd := range cmds {
-		switch cmd.Args.(type) {
-		case []interface{}:
-			err := c.conn.Send(cmd.Cmd, cmd.Args.([]interface{})...)
-			if err != nil {
-				return []PipeLiningResult{}
-			}
-		default:
-			err := c.conn.Send(cmd.Cmd, cmd.Args)
-			if err != nil {
-				return []PipeLiningResult{}
-			}
+	vals, err := c.PipeliningWithError(cmds)
+	if err != nil {
+		if vals == nil { // Send or Flush failed before reading replies.
+			return []PipeLiningResult{}
+		}
+		for len(vals) < len(cmds) {
+			vals = append(vals, PipeLiningResult{Error: err})
 		}
 	}
-	_ = c.conn.Flush()
-
-	vals := make([]PipeLiningResult, len(cmds))
-	for id, _ := range cmds {
-		r := PipeLiningResult{}
-		r.Reply, r.Error = c.conn.Receive()
-		vals[id] = r
-	}
 	return vals
+}
+
+// PipeliningWithError returns command errors in their respective results. On a
+// receive failure it returns the replies already read and the transport error.
+// Commands without replies may already have executed.
+func (c Client) PipeliningWithError(cmds []PipeLiningCmd) ([]PipeLiningResult, error) {
+	if len(cmds) == 0 {
+		return nil, errors.New("no cmds for pipelining")
+	}
+	for _, cmd := range cmds {
+		var err error
+		if args, ok := cmd.Args.([]interface{}); ok {
+			err = c.conn.Send(cmd.Cmd, args...)
+		} else {
+			err = c.conn.Send(cmd.Cmd, cmd.Args)
+		}
+		if err != nil {
+			return nil, err
+		}
+	}
+	if err := c.conn.Flush(); err != nil {
+		return nil, err
+	}
+	vals := make([]PipeLiningResult, len(cmds))
+	for i := range vals {
+		reply, err := c.conn.Receive()
+		if _, commandError := err.(redis.Error); err != nil && !commandError {
+			return vals[:i], err
+		}
+		vals[i] = PipeLiningResult{Reply: reply, Error: err}
+	}
+	return vals, nil
 }
 
 // 自己创建的客户端一定要自己使用关闭

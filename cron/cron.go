@@ -18,14 +18,23 @@ func NewManager() *Manager {
 	return &Manager{c}
 }
 
-func (m *Manager) Register(job ...Job) {
-	for _, j := range job {
-		_ = m.cron.AddJob(j.Frequency(), j)
+func (m *Manager) Register(jobs ...Job) error {
+	schedules := make([]cron.Schedule, len(jobs))
+	for i, job := range jobs {
+		schedule, err := cron.Parse(job.Frequency())
+		if err != nil {
+			return err
+		}
+		schedules[i] = schedule
 	}
+	for i, job := range jobs {
+		m.cron.Schedule(schedules[i], job)
+	}
+	return nil
 }
 
-func (m *Manager) RegisterFunc(frequency string, cmd func()) {
-	_ = m.cron.AddFunc(frequency, cmd)
+func (m *Manager) RegisterFunc(frequency string, cmd func()) error {
+	return m.cron.AddFunc(frequency, cmd)
 }
 
 func (m *Manager) Start() {

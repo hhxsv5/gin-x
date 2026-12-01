@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"io/ioutil"
 	"net/http"
-	"net/http/httputil"
 	"net/url"
 	"runtime"
 	"strings"
@@ -20,9 +19,11 @@ func Recovery() gin.HandlerFunc {
 	return func(c *gin.Context) {
 		defer func() {
 			if err := recover(); err != nil {
-				request, _ := httputil.DumpRequest(c.Request, false)
-				log.Error("[Recovery] panic recovered:", err, "request:", string(request), " ## stack:", string(stack(3)))
-				response.FailJSON(c, codes.SystemError, "")
+				c.Abort()
+				log.Error("[Recovery] panic recovered:", err, " method:", c.Request.Method, " path:", c.Request.URL.Path, " ## stack:", string(stack(3)))
+				if !c.Writer.Written() {
+					response.FailJSON(c, codes.SystemError, "")
+				}
 				return
 			}
 		}()
@@ -30,38 +31,38 @@ func Recovery() gin.HandlerFunc {
 	}
 }
 
+// Cors permits the default local and test.com origins.
 func Cors() gin.HandlerFunc {
-	return func(c *gin.Context) {
-		origin := c.Request.Header.Get("Origin")
-		var headerKeys []string
-		for k, _ := range c.Request.Header {
-			headerKeys = append(headerKeys, k)
-		}
-		headerStr := strings.Join(headerKeys, ", ")
-		if headerStr != "" {
-			headerStr = fmt.Sprintf("Access-Control-Allow-Origin, Access-Control-Allow-Headers, Content-Type, Token, %s", headerStr)
-		} else {
-			headerStr = "Access-Control-Allow-Origin, Access-Control-Allow-Headers, Content-Type, Token"
-		}
+	return CorsWithOrigins("localhost", "127.0.0.1", "test.com")
+}
 
-		if origin != "" {
-			u, err := url.Parse(origin)
-			if err == nil {
-				h := u.Hostname()
-				if h == "127.0.0.1" || h == "localhost" || strings.HasSuffix(h, "test.com") {
-					if u.Port() == "" {
-						origin = fmt.Sprintf("%s://%s", u.Scheme, h)
-					} else {
-						origin = fmt.Sprintf("%s://%s:%s", u.Scheme, h, u.Port())
-					}
+// CorsWithOrigins permits exact hostnames and their subdomains. Ports are unrestricted.
+func CorsWithOrigins(hosts ...string) gin.HandlerFunc {
+	allowed := append([]string(nil), hosts...)
+	return func(c *gin.Context) {
+		c.Writer.Header().Add("Vary", "Origin")
+		origin := c.Request.Header.Get("Origin")
+		u, err := url.Parse(origin)
+		if err == nil && (u.Scheme == "http" || u.Scheme == "https") && u.User == nil && u.Path == "" && u.RawQuery == "" && u.Fragment == "" {
+			h := strings.ToLower(u.Hostname())
+			for _, host := range allowed {
+				host = strings.ToLower(host)
+				if host != "" && (h == host || strings.HasSuffix(h, "."+host)) {
 					c.Header("Access-Control-Allow-Origin", origin)
 					c.Header("Access-Control-Allow-Credentials", "true")
-					c.Header("Access-Control-Allow-Headers", headerStr)
+					c.Header("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, HEAD, OPTIONS")
+					headers := c.Request.Header.Get("Access-Control-Request-Headers")
+					if headers == "" {
+						headers = "Content-Type, Token"
+					}
+					c.Header("Access-Control-Allow-Headers", headers)
+					break
 				}
 			}
 		}
-
-		if c.Request.Method == "OPTIONS" {
+		if c.Request.Method == http.MethodOptions {
+			c.Writer.Header().Add("Vary", "Access-Control-Request-Headers")
+			c.Writer.Header().Add("Vary", "Access-Control-Request-Method")
 			c.AbortWithStatus(http.StatusOK)
 			return
 		}

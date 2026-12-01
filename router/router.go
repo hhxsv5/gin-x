@@ -84,12 +84,18 @@ func (sr *SlimRouter) RegisterGroup(group string, middleware ...gin.HandlerFunc)
 }
 
 func (sr *SlimRouter) RegisterController(ctrl ...Controller) {
-	for _, tc := range ctrl {
-		t := reflect.TypeOf(tc)
-		v := reflect.ValueOf(tc)
-		fc := t.NumField()
-		for i := 0; i < fc; i++ {
-			parseAction(sr.engine, t.Field(i), v.Field(i))
+	registerControllers(sr.engine, ctrl)
+}
+
+func registerControllers(rg gin.IRouter, controllers []Controller) {
+	for _, controller := range controllers {
+		v := reflect.Indirect(reflect.ValueOf(controller))
+		if v.Kind() != reflect.Struct {
+			panic("router: controller must be a struct or a non-nil pointer to a struct")
+		}
+		t := v.Type()
+		for i := 0; i < t.NumField(); i++ {
+			parseAction(rg, t.Field(i), v.Field(i))
 		}
 	}
 }
@@ -99,14 +105,7 @@ type routerGroup struct {
 }
 
 func (g *routerGroup) RegisterController(ctrl ...Controller) {
-	for _, tc := range ctrl {
-		t := reflect.TypeOf(tc)
-		v := reflect.ValueOf(tc)
-		fc := t.NumField()
-		for i := 0; i < fc; i++ {
-			parseAction(g.rg, t.Field(i), v.Field(i))
-		}
-	}
+	registerControllers(g.rg, ctrl)
 }
 
 func (g *routerGroup) RegisterGroup(group string, middleware ...gin.HandlerFunc) *routerGroup {

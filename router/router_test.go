@@ -23,7 +23,7 @@ func TestRegisterControllers(t *testing.T) {
 	ctrl := testController{Get: func(c *gin.Context) { c.String(200, "get") }, Post: func(c *gin.Context) { c.String(201, "post") }}
 	sr.RegisterController(ctrl)
 	group := sr.RegisterGroup("/v1", func(c *gin.Context) { c.Header("X-Group", "yes"); c.Next() })
-	group.RegisterGroup("/nested").RegisterController(ctrl)
+	group.RegisterGroup("/nested").RegisterController(&ctrl)
 	for _, tt := range []struct {
 		method, path, body string
 		code               int
@@ -54,5 +54,18 @@ func TestSupportedMethods(t *testing.T) {
 				t.Fatal(w.Code)
 			}
 		})
+	}
+}
+
+func TestRegisterControllerRejectsNil(t *testing.T) {
+	for _, ctrl := range []Controller{nil, (*testController)(nil)} {
+		func() {
+			defer func() {
+				if got := recover(); got != "router: controller must be a struct or a non-nil pointer to a struct" {
+					t.Errorf("unexpected registration failure: %v", got)
+				}
+			}()
+			NewSlimRouter(gin.New()).RegisterController(ctrl)
+		}()
 	}
 }

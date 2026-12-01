@@ -64,3 +64,39 @@ func TestLogArguments(t *testing.T) {
 		t.Fatal(b.String())
 	}
 }
+
+func TestDailyLogRotationAndClose(t *testing.T) {
+	dir, err := ioutil.TempDir("", "gin-x-rotate-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(dir)
+	w, err := NewDailyLogWriter("app", dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	first := time.Date(2020, 1, 1, 12, 0, 0, 0, time.Local)
+	w.now = func() time.Time { return first }
+	if _, err = w.Write([]byte("first")); err != nil {
+		t.Fatal(err)
+	}
+	w.now = func() time.Time { return first.Add(24 * time.Hour) }
+	if _, err = w.Write([]byte("second")); err != nil {
+		t.Fatal(err)
+	}
+	for name, want := range map[string]string{"app-2020-01-01.log": "first", "app-2020-01-02.log": "second"} {
+		b, err := ioutil.ReadFile(filepath.Join(dir, name))
+		if err != nil || string(b) != want {
+			t.Fatalf("%s: %q %v", name, b, err)
+		}
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = w.Write([]byte("x")); err == nil {
+		t.Fatal("write after close should fail")
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+}

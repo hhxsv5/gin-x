@@ -13,7 +13,7 @@ func TestParsePager(t *testing.T) {
 		query, form  string
 		start, limit uint64
 	}{
-		{"", "", 0, 20}, {"page=3&page_size=10", "", 20, 10},
+		{"", "", 0, 20}, {"page=18446744073709551615&page_size=100", "", ^uint64(0), 100}, {"page=3&page_size=10", "", 20, 10},
 		{"page=0&page_size=0", "", 0, 20}, {"page=bad&page_size=bad", "", 0, 20},
 		{"page=2&page_size=101", "", 100, 100}, {"", "page=4&page_size=5", 15, 5},
 		{"page=2&page_size=3", "page=4&page_size=5", 3, 3},

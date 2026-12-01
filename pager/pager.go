@@ -30,7 +30,12 @@ func ParsePager(ctx *gin.Context) (start, limit uint64) {
 		limit = MaxPageSize
 	}
 
-	start = (page - 1) * limit
+	// Clamp overflowing offsets instead of wrapping to an unrelated page.
+	if page-1 > ^uint64(0)/limit {
+		start = ^uint64(0)
+	} else {
+		start = (page - 1) * limit
+	}
 	return
 }
 
