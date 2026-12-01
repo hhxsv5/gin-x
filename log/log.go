@@ -32,23 +32,23 @@ func entry() *log.Entry {
 }
 
 func Debug(data ...interface{}) {
-	entry().Debug(data)
+	entry().Debug(data...)
 }
 
 func Info(data ...interface{}) {
-	entry().Info(data)
+	entry().Info(data...)
 }
 
 func Warn(data ...interface{}) {
-	entry().Warn(data)
+	entry().Warn(data...)
 }
 
 func Error(data ...interface{}) {
-	entry().Error(data)
+	entry().Error(data...)
 }
 
 func Fatal(data ...interface{}) {
-	entry().Fatal(data)
+	entry().Fatal(data...)
 }
 
 type DailyLogWriter struct {
